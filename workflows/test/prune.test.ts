@@ -102,9 +102,29 @@ test("removes another branch's idle state, but not while it has a live run", () 
   touch(busy, 10);
   mkdirSync(stateDir, { recursive: true });
   const removed = pruneState({ stateDir, keepRuns: 20, keepArtifacts: 5, maxIdleDays: 7, now });
-  expect(removed.branches).toEqual(["perf"]);
+  expect(removed.branches).toEqual(["CalmLens/deploy/perf"]);
   expect(existsSync(idle)).toBe(false);
   expect(existsSync(busy)).toBe(true);
+});
+
+test("removes another workflow's idle state, such as one that moved to hosted CI, but not one used lately", () => {
+  const moved = join(root, "sdks", "test-sdks", "main");
+  const recent = join(root, "CalmLens", "release", "main");
+  touch(run(moved, "2026-11-01T00-00-00-000Z-old"), 10);
+  mkdirSync(join(moved, "workspaces", "javascript-1"), { recursive: true });
+  touch(join(moved, "workspaces", "javascript-1"), 10);
+  touch(join(moved, "workspaces"), 10);
+  touch(moved, 10);
+  touch(run(recent, "2026-11-01T00-00-00-000Z-old"), 10);
+  mkdirSync(join(recent, "workspaces", "build"), { recursive: true });
+  touch(join(recent, "workspaces", "build"), 2);
+  touch(recent, 10);
+  mkdirSync(stateDir, { recursive: true });
+  const removed = pruneState({ stateDir, keepRuns: 20, keepArtifacts: 5, maxIdleDays: 7, now });
+  expect(removed.branches).toEqual(["sdks/test-sdks/main"]);
+  expect(existsSync(join(root, "sdks", "test-sdks"))).toBe(false);
+  expect(existsSync(recent)).toBe(true);
+  expect(existsSync(stateDir)).toBe(true);
 });
 
 test("removes cache entries unused for longer than the limit", () => {

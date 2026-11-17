@@ -1450,8 +1450,8 @@ live.waitingFor = undefined;
 writeStatusNow();
 
 // One run prunes at a time, and never removes a live run or a workspace another run holds
-// (prune.ts): the last 20 runs stay, the last 5 with their artifacts. Idle workspaces and other
-// branches' state are removed after a week, the extra workspaces runs going at once needed after a
+// (prune.ts): the last 20 runs stay, the last 5 with their artifacts. Idle workspaces and every
+// other workflow and branch's state are removed after a week, the extra workspaces runs going at once needed after a
 // day.
 {
   const pruning = tryLease(join(stateDir, "prune.lease"), runId);
@@ -1469,7 +1469,7 @@ writeStatusNow();
       [removed.runs.length, "old run"],
       [removed.artifacts.length, "run's artifacts"],
       [removed.workspaces.length, "idle workspace"],
-      [removed.branches.length, "idle branch"],
+      [removed.branches.length, "idle workflow branch"],
     ].filter(([count]) => (count as number) > 0);
     if (counts.length)
       say(`Pruned ${counts.map(([count, what]) => `${count} ${what}${count === 1 ? "" : "s"}`).join(", ")}`);

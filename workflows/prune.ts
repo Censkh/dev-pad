@@ -2,7 +2,7 @@
 // while and gives every job a fresh machine. Runs of the same workflow and branch can go at once,
 // so a live run and a workspace another run holds (its lease, workspaces.ts) are never removed.
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { alive, tryLease } from "./leases";
 import type { RunStatus } from "./status";
 import { isExtraPoolMember, workspaceLeasePath } from "./workspaces";
@@ -94,21 +94,31 @@ export function pruneState(options: PruneOptions) {
     removed.workspaces.push(name);
   }
 
-  // Other branches' state for the same workflow, once idle that long and with no live run.
-  const workflowDir = join(options.stateDir, "..");
-  const branch = options.stateDir.split("/").pop();
-  for (const name of directories(workflowDir)) {
-    if (name === branch) continue;
-    const dir = join(workflowDir, name);
-    const lastRun = directories(join(dir, "runs"))
-      .map((run) => mtime(join(dir, "runs", run)))
-      .reduce((latest, time) => Math.max(latest, time), mtime(dir));
-    const running = directories(join(dir, "runs")).some((run) => live(join(dir, "runs", run)));
-    if (!running && now - lastRun > options.maxIdleDays * DAY) {
-      rmSync(dir, { recursive: true, force: true });
-      removed.branches.push(name);
+  // Every other workflow and branch's state under the same root (<root>/<repository>/<workflow>/
+  // <branch>), once idle that long and with no live run: a workflow that no longer runs here, such
+  // as one moved to hosted CI, never runs again to prune itself.
+  const root = join(options.stateDir, "..", "..", "..");
+  for (const repository of directories(root))
+    for (const workflow of directories(join(root, repository))) {
+      const workflowDir = join(root, repository, workflow);
+      for (const branch of directories(workflowDir)) {
+        const dir = join(workflowDir, branch);
+        if (resolve(dir) === resolve(options.stateDir)) continue;
+        const runs = directories(join(dir, "runs"));
+        const lastUse = [
+          ...runs.map((run) => join(dir, "runs", run)),
+          ...directories(join(dir, "workspaces")).map((name) => join(dir, "workspaces", name)),
+        ]
+          .map(mtime)
+          .reduce((latest, time) => Math.max(latest, time), mtime(dir));
+        const running = runs.some((run) => live(join(dir, "runs", run)));
+        if (!running && now - lastUse > options.maxIdleDays * DAY) {
+          rmSync(dir, { recursive: true, force: true });
+          removed.branches.push(`${repository}/${workflow}/${branch}`);
+        }
+      }
+      if (!directories(workflowDir).length) rmSync(workflowDir, { recursive: true, force: true });
     }
-  }
   return removed;
 }
 
