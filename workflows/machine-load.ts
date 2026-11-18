@@ -96,10 +96,24 @@ export function waitNote(wait: Wait) {
 /**
  * The CPUs a combination started under `load` may use, which its steps get as DEVPAD_JOB_CPUS to
  * size their own parallelism: the idle ones, shared with the `ready` combinations of its run that
- * are waiting to start with it, and at least one.
+ * are waiting to start with it, and never fewer than `minimum` (DEVPAD_MIN_JOB_CPUS, by default a
+ * quarter of the machine's). A suite sizes its workers once, at its start, so a share of a busy
+ * moment kept it to one worker for its whole run even after the jobs beside it finished; test
+ * workers mostly wait on runtimes, browsers and containers, so a modest overlap costs little.
  */
-export function jobCpus(load: Load, ready: number) {
-  return Math.max(1, Math.floor((load.cpus * (1 - load.cpuBusy)) / Math.max(1, ready)));
+export function jobCpus(load: Load, ready: number, minimum = minJobCpus(load.cpus)) {
+  const share = Math.floor((load.cpus * (1 - load.cpuBusy)) / Math.max(1, ready));
+  return Math.max(1, Math.min(load.cpus, Math.max(minimum, share)));
+}
+
+/** The fewest CPUs a combination gets: DEVPAD_MIN_JOB_CPUS, else a quarter of `cpus`. */
+export function minJobCpus(cpus: number, env: Record<string, string | undefined> = process.env) {
+  const value = env.DEVPAD_MIN_JOB_CPUS;
+  if (value === undefined || value === "") return Math.max(1, Math.floor(cpus / 4));
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1)
+    throw new Error("DEVPAD_MIN_JOB_CPUS must be a whole number of at least 1");
+  return parsed;
 }
 
 export class MachineLoad {

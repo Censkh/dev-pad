@@ -72,7 +72,7 @@ import {
   type Value,
 } from "./expressions";
 import { alive, type Lease, leaseHolder, tryLease } from "./leases";
-import { jobCpus, loadLimits, MachineLoad, waitNote } from "./machine-load";
+import { jobCpus, loadLimits, MachineLoad, minJobCpus, waitNote } from "./machine-load";
 import { PortReservations } from "./ports";
 import type { NeedResult, Processor, Processors, RunInfo, StepRun } from "./processor";
 import { StepFailure } from "./processor";
@@ -1483,6 +1483,7 @@ writeStatusNow();
 // --jobs caps how many of this run's combinations run at once.
 const slots = single["--jobs"] ? Math.max(1, Number(single["--jobs"])) : Number.POSITIVE_INFINITY;
 const machineLoad = new MachineLoad(join(toolCache, "machine-load"), loadLimits());
+const minimumJobCpus = minJobCpus(availableParallelism());
 let freeSlots = slots;
 // This run's combinations that went through the load gate and are still running: with none, the
 // next starts whatever the load, so a busy machine never stalls the run.
@@ -1591,7 +1592,7 @@ async function withSlot(
     updateStatus();
   }
   try {
-    if (load) await work(jobCpus(load, readyToAdmit + 1));
+    if (load) await work(jobCpus(load, readyToAdmit + 1, minimumJobCpus));
   } finally {
     if (load) admitted--;
     freeSlots++;

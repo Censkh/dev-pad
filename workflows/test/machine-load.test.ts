@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { jobCpus, type Load, loadLimits, MachineLoad, type Wait } from "../machine-load";
+import { jobCpus, type Load, loadLimits, MachineLoad, minJobCpus, type Wait } from "../machine-load";
 
 const directories: string[] = [];
 afterEach(() => {
@@ -84,10 +84,20 @@ test("a waiting combination gives up when told to stop", async () => {
   expect(await admitted).toBeUndefined();
 });
 
-test("a combination's CPUs are the idle ones, shared with the run's others starting with it, and at least one", () => {
-  expect(jobCpus({ ...idle, cpuBusy: 0.25 }, 3)).toBe(4);
-  expect(jobCpus({ ...idle, cpuBusy: 0 }, 1)).toBe(16);
-  expect(jobCpus({ ...idle, cpuBusy: 1 }, 1)).toBe(1);
+test("a combination's CPUs are the idle ones, shared with the run's others starting with it, and at least the minimum", () => {
+  expect(jobCpus({ ...idle, cpuBusy: 0.25 }, 2, 1)).toBe(6);
+  expect(jobCpus({ ...idle, cpuBusy: 0 }, 1, 1)).toBe(16);
+  expect(jobCpus({ ...idle, cpuBusy: 1 }, 1, 1)).toBe(1);
+  // Ten starting together on a busy machine still get the minimum each, never more than the machine.
+  expect(jobCpus({ ...idle, cpuBusy: 0.5 }, 10, 4)).toBe(4);
+  expect(jobCpus({ ...idle, cpuBusy: 1 }, 1, 32)).toBe(16);
+});
+
+test("the minimum is a quarter of the machine's CPUs unless DEVPAD_MIN_JOB_CPUS sets it", () => {
+  expect(minJobCpus(16, {})).toBe(4);
+  expect(minJobCpus(2, {})).toBe(1);
+  expect(minJobCpus(16, { DEVPAD_MIN_JOB_CPUS: "2" })).toBe(2);
+  expect(() => minJobCpus(16, { DEVPAD_MIN_JOB_CPUS: "0" })).toThrow("DEVPAD_MIN_JOB_CPUS");
 });
 
 test("the limits come from the environment, and a negative one is refused", () => {

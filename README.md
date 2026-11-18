@@ -211,7 +211,7 @@ sharing a tool cache are spaced 10 seconds apart, and a run with nothing running
 starts its next job. Tune it with `DEVPAD_MAX_CPU_BUSY` (percent),
 `DEVPAD_MIN_FREE_MEMORY_GIB` and `DEVPAD_LOAD_SETTLE_SECONDS`; `--jobs <n>` caps one run.
 Each job's steps get `DEVPAD_JOB_CPUS`, the CPUs idle when it started, to size their own
-parallelism.
+parallelism, and never fewer than `DEVPAD_MIN_JOB_CPUS` (by default a quarter of the machine's).
 
 Without the dashboard, run:
 
