@@ -3,6 +3,7 @@
 // is silently ignored here. Toolchains are taken from this Mac (Homebrew, java_home, uv) or
 // downloaded from their official release with a checked SHA-256 into the tool cache.
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { Processor, StepRun } from "./processor";
 import { StepFailure } from "./processor";
@@ -163,13 +164,28 @@ const setupNode: Action = {
     const major = step.input("node-version").replace(/^v/, "").split(".")[0];
     if (!/^\d+$/.test(major))
       throw new StepFailure(`node-version ${step.input("node-version")} is not a major version`);
-    // The Node already on the PATH, whatever its version: local runs use this Mac's Node rather than
-    // asking nodejs.org for the latest release of the requested major on every job, so a DNS outage
-    // can't fail a job that already has a Node to run.
+    // The Node already on the PATH when it's at least the requested major: local runs use this Mac's
+    // Node rather than asking nodejs.org for the latest release of the requested major on every job,
+    // so a DNS outage can't fail a job that already has a Node to run. An older one can't run what the
+    // workflow expects (Node 22 runs no .ts scripts), so an installed Node of the requested major
+    // (nvm's, then Homebrew's) comes next, and the download last.
     const current = versionOf(["node", "--version"], step.env);
-    if (current) {
-      const differs = current.replace(/^v/, "").split(".")[0] !== major;
+    const currentMajor = Number(current?.replace(/^v/, "").split(".")[0]);
+    if (current && currentMajor >= Number(major)) {
+      const differs = currentMajor !== Number(major);
       return step.log(`Using node ${current} from the PATH${differs ? ` (the workflow asks for ${major})` : ""}`);
+    }
+    const nvm = join(step.env.NVM_DIR ?? process.env.NVM_DIR ?? join(homedir(), ".nvm"), "versions/node");
+    const installed = existsSync(nvm)
+      ? readdirSync(nvm)
+          .filter((version) => version.startsWith(`v${major}.`) && existsSync(join(nvm, version, "bin/node")))
+          .sort((a, b) => Bun.semver.order(b, a))[0]
+      : undefined;
+    if (installed) {
+      step.addPath(join(nvm, installed, "bin"));
+      return step.log(
+        `Using node ${installed} from nvm${current ? ` (the PATH's ${current} is older than ${major})` : ""}`,
+      );
     }
     const brew = `/opt/homebrew/opt/node@${major}/bin`;
     if (existsSync(join(brew, "node"))) {

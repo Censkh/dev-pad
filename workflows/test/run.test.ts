@@ -144,6 +144,8 @@ jobs:
           node-version: 1
       - name: Node Version
 `;
+// Asks for Node 99 with an older Node on the PATH, so only nvm's Node 99 passes it.
+const newerNodeWorkflow = nodeWorkflow.replace("node-version: 1", "node-version: 99");
 const nodeProcessors = `
 export const processors = {
   async "Node Version"(step) {
@@ -200,6 +202,7 @@ beforeAll(() => {
   writeFileSync(join(repo, ".github/workflows/turns.yml"), turnsWorkflow);
   writeFileSync(join(repo, ".github/workflows/fast.yml"), fastWorkflow);
   writeFileSync(join(repo, ".github/workflows/node.yml"), nodeWorkflow);
+  writeFileSync(join(repo, ".github/workflows/newer-node.yml"), newerNodeWorkflow);
   writeFileSync(join(dir, "node.ts"), nodeProcessors);
   writeFileSync(join(dir, "turns.ts"), turnsProcessors);
   writeFileSync(join(dir, "fast.ts"), fastProcessors);
@@ -930,6 +933,40 @@ test.skipIf(!canRun)(
     expect(results.jobs.node.result).toBe("success");
     expect(result.exitCode).toBe(0);
     expect(readFileSync(out, "utf8").trim()).toBe("v99.0.0");
+  },
+  30_000,
+);
+
+test.skipIf(!canRun)(
+  "setup-node passes over an older Node on the PATH for an installed one of the requested major",
+  () => {
+    const stateDir = join(dir, "newer-node");
+    const bin = join(dir, "old-node-bin");
+    const nvm = join(dir, "nvm");
+    const nvmBin = join(nvm, "versions/node/v99.1.0/bin");
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(nvmBin, { recursive: true });
+    writeFileSync(join(bin, "node"), "#!/bin/sh\necho v1.0.0\n", { mode: 0o755 });
+    writeFileSync(join(nvmBin, "node"), "#!/bin/sh\necho v99.1.0\n", { mode: 0o755 });
+    const out = join(dir, "newer-node-version.txt");
+    const result = Bun.spawnSync(
+      [
+        "bun",
+        runner,
+        join(repo, ".github/workflows/newer-node.yml"),
+        "--processors",
+        join(dir, "node.ts"),
+        "--state",
+        stateDir,
+      ],
+      {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, NVM_DIR: nvm, NODE_VERSION_OUT: out },
+      },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(readFileSync(out, "utf8").trim()).toBe("v99.1.0");
   },
   30_000,
 );
