@@ -163,8 +163,14 @@ const setupNode: Action = {
     const major = step.input("node-version").replace(/^v/, "").split(".")[0];
     if (!/^\d+$/.test(major))
       throw new StepFailure(`node-version ${step.input("node-version")} is not a major version`);
+    // The Node already on the PATH, whatever its version: local runs use this Mac's Node rather than
+    // asking nodejs.org for the latest release of the requested major on every job, so a DNS outage
+    // can't fail a job that already has a Node to run.
     const current = versionOf(["node", "--version"], step.env);
-    if (current?.replace(/^v/, "").split(".")[0] === major) return step.log(`Using node ${current}`);
+    if (current) {
+      const differs = current.replace(/^v/, "").split(".")[0] !== major;
+      return step.log(`Using node ${current} from the PATH${differs ? ` (the workflow asks for ${major})` : ""}`);
+    }
     const brew = `/opt/homebrew/opt/node@${major}/bin`;
     if (existsSync(join(brew, "node"))) {
       step.addPath(brew);

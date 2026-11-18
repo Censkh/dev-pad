@@ -134,6 +134,23 @@ jobs:
     steps:
       - name: Quick
 `;
+// Node 1 has no release, so the job passes only by using the Node already on the PATH.
+const nodeWorkflow = `
+jobs:
+  node:
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 1
+      - name: Node Version
+`;
+const nodeProcessors = `
+export const processors = {
+  async "Node Version"(step) {
+    await Bun.write(process.env.NODE_VERSION_OUT, await step.output("node", ["--version"]));
+  },
+};
+`;
 const fastProcessors = `
 import { existsSync } from "node:fs";
 export const processors = {
@@ -182,6 +199,8 @@ beforeAll(() => {
   writeFileSync(join(repo, ".github/workflows/probe.yml"), workflow);
   writeFileSync(join(repo, ".github/workflows/turns.yml"), turnsWorkflow);
   writeFileSync(join(repo, ".github/workflows/fast.yml"), fastWorkflow);
+  writeFileSync(join(repo, ".github/workflows/node.yml"), nodeWorkflow);
+  writeFileSync(join(dir, "node.ts"), nodeProcessors);
   writeFileSync(join(dir, "turns.ts"), turnsProcessors);
   writeFileSync(join(dir, "fast.ts"), fastProcessors);
   writeFileSync(join(dir, "processors.ts"), processors.replace("__PIDFILE__", join(dir, "orphan.pid")));
@@ -881,3 +900,36 @@ describe.skipIf(!canRun)("failing fast", () => {
     expect(existsSync(`${release}.failure-step`)).toBe(true);
   }, 30_000);
 });
+
+test.skipIf(!canRun)(
+  "setup-node uses the Node already on the PATH, whatever its version",
+  () => {
+    const stateDir = join(dir, "node");
+    const bin = join(dir, "fake-node-bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "node"), "#!/bin/sh\necho v99.0.0\n", { mode: 0o755 });
+    const out = join(dir, "node-version.txt");
+    const result = Bun.spawnSync(
+      [
+        "bun",
+        runner,
+        join(repo, ".github/workflows/node.yml"),
+        "--processors",
+        join(dir, "node.ts"),
+        "--state",
+        stateDir,
+      ],
+      {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, NODE_VERSION_OUT: out },
+      },
+    );
+    const runs = join(stateDir, "probe/node/main/runs");
+    const results = JSON.parse(readFileSync(join(runs, readdirSync(runs)[0], "results.json"), "utf8"));
+    expect(results.jobs.node.result).toBe("success");
+    expect(result.exitCode).toBe(0);
+    expect(readFileSync(out, "utf8").trim()).toBe("v99.0.0");
+  },
+  30_000,
+);
