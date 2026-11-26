@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.14.0
+
+### Minor Changes
+
+- 897491a: Workflow runs start every job and matrix combination as soon as its `needs` are met, as GitHub Actions does, instead of by the machine's load. The CPU and memory gate, the spacing between starts and the start order by expected duration are gone, with `DEVPAD_MAX_CPU_BUSY`, `DEVPAD_MIN_FREE_MEMORY_GIB`, `DEVPAD_LOAD_SETTLE_SECONDS` and the processors module's `startFirst` export. Exclusive groups, `step.openPorts` reservations and `--jobs` (now only an explicit cap) still hold, and a strategy's `max-parallel` is now honoured. `DEVPAD_JOB_CPUS` is the machine's CPUs shared with the run's combinations running when a combination starts, at least `DEVPAD_MIN_JOB_CPUS`. Starting everything at once loads the machine more, so timing-sensitive suites may need `--jobs` or an exclusive group.
+
+### Patch Changes
+
+- 24352e8: Each job's steps get at least a quarter of the machine's CPUs as `DEVPAD_JOB_CPUS` (`DEVPAD_MIN_JOB_CPUS` sets another minimum), rather than only the share idle when the job started, which left jobs that started together on one worker each for their whole run. `actions/setup-node` uses the Node already on the PATH when it is at least the requested major, then an installed nvm or Homebrew Node of that major, and downloads one only when there is none, so local runs no longer need nodejs.org.
+
 ## 0.13.0
 
 ### Minor Changes
