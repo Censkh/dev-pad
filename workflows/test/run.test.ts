@@ -2,7 +2,7 @@
 // marker files, and checks what ran, in which order and with what.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 // The runner stops a step's commands through GNU timeout.
@@ -134,6 +134,50 @@ jobs:
     steps:
       - name: Quick
 `;
+// A matrix job's three combinations and another job are ready at once; a third job needs the other.
+const togetherWorkflow = `
+jobs:
+  wide:
+    strategy:
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - name: Meet
+  other:
+    steps:
+      - name: Meet
+  after:
+    needs: other
+    steps:
+      - name: Meet
+`;
+// Each combination records when it ran, the port it was given and its DEVPAD_JOB_CPUS. With
+// MEET set, a combination waits until that many have started and fails if they never do, so the
+// run passes only when they all run at the same time; otherwise each holds for HOLD_MS.
+const togetherProcessors = `
+import { readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export const exclusive = process.env.EXCLUSIVE ? [["wide"]] : [];
+export const processors = {
+  async Meet(step) {
+    const out = process.env.OUT;
+    const key = step.strategy.jobTotal > 1 ? step.jobId + "-" + step.strategy.jobIndex : step.jobId;
+    const started = Date.now();
+    const [port] = await step.openPorts(1, 47100);
+    const cpus = Number(await step.output("/usr/bin/printenv", ["DEVPAD_JOB_CPUS"]));
+    writeFileSync(join(out, key + ".started"), "");
+    const meet = Number(process.env.MEET ?? 0);
+    if (meet) {
+      const deadline = Date.now() + 20_000;
+      while (readdirSync(out).filter((name) => name.endsWith(".started")).length < meet) {
+        if (Date.now() > deadline) throw new Error("the other combinations never started alongside this one");
+        await Bun.sleep(50);
+      }
+    } else await Bun.sleep(Number(process.env.HOLD_MS ?? 0));
+    writeFileSync(join(out, key + ".json"), JSON.stringify({ started, finished: Date.now(), port, cpus }));
+  },
+};
+`;
 // Node 1 has no release, so the job passes only by using the Node already on the PATH.
 const nodeWorkflow = `
 jobs:
@@ -174,7 +218,6 @@ export const processors = {
 const turnsProcessors = `
 import { existsSync, writeFileSync } from "node:fs";
 export const exclusive = process.env.EXCLUSIVE ? [["slow"]] : [];
-export const startFirst = process.env.START_FIRST ? ["quick"] : [];
 export const processors = {
   async Hold(step) {
     // Which workspace this run's Hold has, by runner.
@@ -190,10 +233,6 @@ export const processors = {
 
 beforeAll(() => {
   if (!canRun) return;
-  // Runners the tests start weigh no real load and don't space their starts out, unless a test says.
-  process.env.DEVPAD_LOAD_SETTLE_SECONDS = "0";
-  process.env.DEVPAD_MAX_CPU_BUSY = "100";
-  process.env.DEVPAD_MIN_FREE_MEMORY_GIB = "0";
   dir = mkdtempSync(join(tmpdir(), "local-workflows-"));
   repo = join(dir, "probe");
   state = join(dir, "state");
@@ -201,6 +240,12 @@ beforeAll(() => {
   writeFileSync(join(repo, ".github/workflows/probe.yml"), workflow);
   writeFileSync(join(repo, ".github/workflows/turns.yml"), turnsWorkflow);
   writeFileSync(join(repo, ".github/workflows/fast.yml"), fastWorkflow);
+  writeFileSync(join(repo, ".github/workflows/together.yml"), togetherWorkflow);
+  writeFileSync(
+    join(repo, ".github/workflows/one-by-one.yml"),
+    togetherWorkflow.replace("    strategy:\n", "    strategy:\n      max-parallel: 1\n"),
+  );
+  writeFileSync(join(dir, "together.ts"), togetherProcessors);
   writeFileSync(join(repo, ".github/workflows/node.yml"), nodeWorkflow);
   writeFileSync(join(repo, ".github/workflows/newer-node.yml"), newerNodeWorkflow);
   writeFileSync(join(dir, "node.ts"), nodeProcessors);
@@ -636,16 +681,7 @@ export const processors = { Hold: async () => {}, Quick: async () => {} };`,
 });
 
 describe.skipIf(!canRun)("runs going at once", () => {
-  // busy: the machine's CPUs always count as busier than the limit, so only a run's first
-  // combination starts while another of its own runs.
-  const start = (
-    stateDir: string,
-    release: string,
-    extra: string[] = [],
-    exclusive = false,
-    busy = false,
-    startFirst = false,
-  ) =>
+  const start = (stateDir: string, release: string, extra: string[] = [], exclusive = false) =>
     Bun.spawn(
       [
         "bun",
@@ -655,7 +691,7 @@ describe.skipIf(!canRun)("runs going at once", () => {
         join(dir, "turns.ts"),
         "--state",
         stateDir,
-        // Load gate, exclusive groups and ports of their own, not the machine's real ones.
+        // Exclusive groups and ports of their own, not the machine's real ones.
         "--tool-cache",
         join(release, "..", `${release.split("/").pop()}-tools`),
         ...extra,
@@ -667,8 +703,6 @@ describe.skipIf(!canRun)("runs going at once", () => {
           ...process.env,
           RELEASE: release,
           EXCLUSIVE: exclusive ? "1" : "",
-          ...(busy ? { DEVPAD_MAX_CPU_BUSY: "0" } : {}),
-          START_FIRST: startFirst ? "1" : "",
         },
       },
     );
@@ -772,66 +806,6 @@ describe.skipIf(!canRun)("runs going at once", () => {
     ).toEqual([]);
   }, 60_000);
 
-  test("a job waiting for the machine's load is queued, saying why, and starts once its run's other job ends", async () => {
-    const release = join(dir, "release-load");
-    const stateDir = join(dir, "turns-load");
-    const run = start(stateDir, release, ["--dry-run"], false, true);
-    type Jobs = { jobs?: { id: string; state: string; note?: string }[] };
-    // Neither job is timed, so the slow one, first in the workflow, starts first and the quick
-    // one waits behind it for the busy CPUs.
-    const queued = await until(() =>
-      (statuses(stateDir)[0] as unknown as Jobs)?.jobs?.find((job) => job.id === "quick" && job.note),
-    );
-    expect(queued.state).toBe("queued");
-    expect(queued.note).toMatch(/^CPU \d+% busy$/);
-    writeFileSync(release, "");
-    expect(await run.exited).toBe(0);
-    const quick = (statuses(stateDir)[0] as unknown as Jobs).jobs!.find((job) => job.id === "quick")!;
-    expect(quick.state).toBe("success");
-    expect(quick.note).toBeUndefined();
-  }, 60_000);
-
-  test("a job that has reliably taken seconds starts without waiting for the machine's load", async () => {
-    const release = join(dir, "release-quick");
-    const quickState = join(dir, "turns-quick");
-    // Three runs time the quick job on its own.
-    for (let run = 0; run < 3; run++) expect(await start(quickState, release, ["--job", "quick"]).exited).toBe(0);
-    // The slow job holds and the CPUs count as busy, but the quick job doesn't wait.
-    const run = start(quickState, release, ["--dry-run"], false, true);
-    type Jobs = { jobs?: { id: string; state: string }[] };
-    const state = (status: Jobs, id: string) => status.jobs?.find((job) => job.id === id)?.state;
-    // The run whose slow job holds, once its quick job is done.
-    const holding = await until(() =>
-      (statuses(quickState) as unknown as Jobs[]).find(
-        (status) =>
-          state(status, "slow") === "running" &&
-          state(status, "quick") !== "queued" &&
-          state(status, "quick") !== "running",
-      ),
-    );
-    expect(state(holding, "quick")).toBe("success");
-    writeFileSync(release, "");
-    expect(await run.exited).toBe(0);
-  }, 60_000);
-
-  test("a start-first job starts without waiting for the machine's load, though never timed", async () => {
-    const release = join(dir, "release-start-first");
-    const stateDir = join(dir, "turns-start-first");
-    // The slow job holds and the CPUs count as busy: without startFirst the quick job would queue
-    // behind it (the test above), but it runs and finishes while the slow job still holds.
-    const run = start(stateDir, release, ["--dry-run"], false, true, true);
-    type Jobs = { jobs?: { id: string; state: string }[] };
-    const state = (status: Jobs, id: string) => status.jobs?.find((job) => job.id === id)?.state;
-    const holding = await until(() =>
-      (statuses(stateDir) as unknown as Jobs[]).find(
-        (status) => state(status, "slow") === "running" && state(status, "quick") === "success",
-      ),
-    );
-    expect(state(holding, "quick")).toBe("success");
-    writeFileSync(release, "");
-    expect(await run.exited).toBe(0);
-  }, 60_000);
-
   test("an exclusive group holds across runs, even with state of their own", async () => {
     const release = join(dir, "release-exclusive");
     const olderState = join(dir, "turns-exclusive-a");
@@ -871,6 +845,81 @@ describe.skipIf(!canRun)("runs going at once", () => {
     const [olderStatus, newerStatus] = statuses(stateDir);
     expect(olderStatus.state).toBe("passed");
     expect(newerStatus.state).toBe("passed");
+  }, 60_000);
+});
+
+describe.skipIf(!canRun)("starting combinations", () => {
+  type Ran = { started: number; finished: number; port: number; cpus: number };
+  // Runs a workflow of together.ts's in state and a tool cache of its own; returns its exit code and
+  // what each combination recorded, by key.
+  const run = async (name: string, file: string, env: Record<string, string>, extra: string[] = []) => {
+    const out = join(dir, `together-${name}`);
+    mkdirSync(out, { recursive: true });
+    const runner_ = Bun.spawn(
+      [
+        "bun",
+        runner,
+        join(repo, `.github/workflows/${file}`),
+        "--processors",
+        join(dir, "together.ts"),
+        "--state",
+        join(dir, `together-${name}-state`),
+        "--tool-cache",
+        join(dir, `together-${name}-tools`),
+        "--dry-run",
+        ...extra,
+      ],
+      { stdout: "pipe", stderr: "pipe", env: { ...process.env, OUT: out, ...env } },
+    );
+    const output = await new Response(runner_.stdout).text();
+    const code = await runner_.exited;
+    const ran: Record<string, Ran> = {};
+    for (const entry of readdirSync(out))
+      if (entry.endsWith(".json")) ran[entry.slice(0, -5)] = JSON.parse(readFileSync(join(out, entry), "utf8"));
+    return { code, ran, output };
+  };
+  // Whether no two of the combinations ran at the same time.
+  const oneAtATime = (combinations: Ran[]) =>
+    [...combinations]
+      .sort((a, b) => a.started - b.started)
+      .every((combination, index, sorted) => index === 0 || combination.started >= sorted[index - 1]!.finished);
+
+  test("every job and matrix combination whose needs are met starts at once, each with ports of its own", async () => {
+    // Each of the four ready combinations waits for the other three to start, so the run passes
+    // only if they all run at the same time.
+    const { code, ran, output } = await run("at-once", "together.yml", { MEET: "4", DEVPAD_MIN_JOB_CPUS: "1" });
+    expect(code, output).toBe(0);
+    expect(Object.keys(ran).sort()).toEqual(["after", "other", "wide-1", "wide-2", "wide-3"]);
+    const together = ["wide-1", "wide-2", "wide-3", "other"].map((key) => ran[key]!);
+    expect(new Set(together.map((combination) => combination.port)).size).toBe(4);
+    // The machine's CPUs shared by the four running together.
+    for (const combination of together)
+      expect(combination.cpus).toBe(Math.max(1, Math.floor(availableParallelism() / 4)));
+    // The job that needs another still waits for it.
+    expect(ran.after!.started).toBeGreaterThanOrEqual(ran.other!.finished);
+  }, 60_000);
+
+  test("an exclusive group runs one combination at a time while other jobs run alongside", async () => {
+    const { code, ran, output } = await run("exclusive", "together.yml", { EXCLUSIVE: "1", HOLD_MS: "700" });
+    expect(code, output).toBe(0);
+    const wide = ["wide-1", "wide-2", "wide-3"].map((key) => ran[key]!);
+    expect(oneAtATime(wide)).toBe(true);
+    expect(ran.other!.started).toBeLessThan(Math.min(...wide.map((combination) => combination.finished)));
+  }, 60_000);
+
+  test("a strategy's max-parallel caps how many of its job's combinations run at once", async () => {
+    const { code, ran, output } = await run("max-parallel", "one-by-one.yml", { HOLD_MS: "700" });
+    expect(code, output).toBe(0);
+    const wide = ["wide-1", "wide-2", "wide-3"].map((key) => ran[key]!);
+    expect(oneAtATime(wide)).toBe(true);
+    expect(ran.other!.started).toBeLessThan(Math.min(...wide.map((combination) => combination.finished)));
+  }, 60_000);
+
+  test("--jobs caps how many of the run's combinations run at once", async () => {
+    const { code, ran, output } = await run("capped", "together.yml", { HOLD_MS: "300" }, ["--jobs", "1"]);
+    expect(code, output).toBe(0);
+    expect(Object.keys(ran)).toHaveLength(5);
+    expect(oneAtATime(Object.values(ran))).toBe(true);
   }, 60_000);
 });
 

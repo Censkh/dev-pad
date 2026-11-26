@@ -2,7 +2,7 @@
 // by the web GUI (gui.ts), and the rule for when a new run supersedes an older one.
 
 export type StepState = "running" | "success" | "failure" | "skipped";
-// A queued job is ready to run and waits for the machine's load to leave room for it, or for --jobs.
+// A queued job is ready to run and waits for an exclusive group, its strategy's max-parallel or --jobs.
 export type JobState = "pending" | "queued" | "running" | "success" | "failure" | "skipped" | "cancelled";
 export type RunState = "queued" | "running" | "passed" | "failed" | "cancelled";
 

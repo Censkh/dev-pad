@@ -30,8 +30,9 @@
 //   --matrix <k=v>   Run only the matrix combinations whose k is v, in jobs whose matrix has
 //                    a k (repeatable): `--job backend-tests --matrix shard=2`. Combinations
 //                    keep their positions, so shard 2 of 5 is still 2/5.
-//   --jobs <n>       At most this many of the run's job combinations at once. Without it the
-//                    machine's load decides (machine-load.ts). Each combination has its own workspace.
+//   --jobs <n>       At most this many of the run's job combinations at once. Without it every
+//                    combination starts as soon as its needs are met, as on GitHub. Each
+//                    combination has its own workspace.
 //   --processors <module>  The processors module (default processors/<repository>/<workflow>.ts).
 //   --state <dir>    Where workspaces and runs live (default .local/workflows).
 //   --check          Check that every step that can run locally has a processor, that every
@@ -71,13 +72,12 @@ import {
   UnknownContextError,
   type Value,
 } from "./expressions";
+import { jobCpus, minJobCpus } from "./job-cpus";
 import { alive, type Lease, leaseHolder, tryLease } from "./leases";
-import { jobCpus, loadLimits, MachineLoad, minJobCpus, waitNote } from "./machine-load";
 import { PortReservations } from "./ports";
 import type { NeedResult, Processor, Processors, RunInfo, StepRun } from "./processor";
 import { StepFailure } from "./processor";
 import { pruneState } from "./prune";
-import { chainSeconds, isQuick, jobDuration, startOrder, type Waiter } from "./schedule";
 import {
   type CombinationStatus,
   decideSupersession,
@@ -135,10 +135,6 @@ type Loaded = {
   // Where the workflow's secrets come from, by name (`secrets.<NAME>`): a function that reads the
   // value, or one with how often to read it again (EnvProvider).
   env: Record<string, EnvProvider>;
-  // Jobs whose combinations start as soon as their needs allow, without waiting for the machine's
-  // load: long work on the run's critical path, such as a deploying run's build, which otherwise
-  // waits behind the tests that fill the machine although nothing it does depends on them.
-  startFirst: string[];
 };
 
 /**
@@ -187,7 +183,6 @@ async function load(
         deployJobs?: string[];
         optionalSecrets?: string[];
         preserve?: string[];
-        startFirst?: string[];
         env?: Record<string, EnvProvider>;
       })
     : {};
@@ -210,7 +205,6 @@ async function load(
     deployJobs: imported.deployJobs ?? [],
     optionalSecrets: new Set(imported.optionalSecrets ?? []),
     preserve: imported.preserve ?? [],
-    startFirst: imported.startFirst ?? [],
     processorsModule: existsSync(module) ? module : undefined,
     env: imported.env ?? {},
   };
@@ -369,8 +363,6 @@ function check(loaded: Loaded, selected: Set<string>, partial = false): string[]
   );
   for (const name of Object.keys(loaded.env))
     if (!secretNames.has(name)) errors.push(`${loaded.file}: env provides '${name}', which no step reads as a secret`);
-  for (const id of loaded.startFirst)
-    if (!loaded.workflow.jobs[id]) errors.push(`${loaded.file}: start-first job '${id}' doesn't exist`);
   for (const path of loaded.preserve)
     if (!isPreservablePath(path))
       errors.push(`${loaded.file}: preserved path '${path}' isn't a plain path inside the workspace`);
@@ -705,44 +697,6 @@ const live: RunStatus = {
     combinations: [],
   })),
 };
-// Each combination's duration in the latest runs of this workflow on this branch, by job, for the
-// start order (schedule.ts); one never timed counts as longest. Every timing in those runs, by
-// combination, says whether it is quick enough to start without waiting for the machine's load.
-const previousSeconds = new Map<string, number>();
-const previousTimings = new Map<string, number[]>();
-const previousJobSeconds = new Map<string, Map<string, number>>();
-try {
-  const earlier = readdirSync(join(stateDir, "runs"))
-    .filter((name) => name !== runId)
-    .sort()
-    .reverse()
-    .slice(0, 10);
-  for (const name of earlier) {
-    try {
-      const status = JSON.parse(readFileSync(join(stateDir, "runs", name, "status.json"), "utf8")) as RunStatus;
-      for (const job of status.jobs)
-        for (const combination of job.combinations)
-          if (combination.startedAt && combination.finishedAt) {
-            const seconds = (Date.parse(combination.finishedAt) - Date.parse(combination.startedAt)) / 1000;
-            previousTimings.set(combination.key, [...(previousTimings.get(combination.key) ?? []), seconds]);
-            if (previousSeconds.has(combination.key)) continue;
-            previousSeconds.set(combination.key, seconds);
-            if (!previousJobSeconds.has(job.id)) previousJobSeconds.set(job.id, new Map());
-            previousJobSeconds.get(job.id)!.set(combination.key, seconds);
-          }
-    } catch {}
-  }
-} catch {}
-const expectedSeconds = (key: string) => previousSeconds.get(key) ?? Number.POSITIVE_INFINITY;
-const isExclusive = (id: string) => loaded.exclusive.some((group) => group.includes(id));
-// The longest chain of jobs still to run that wait for this one, from their previous durations.
-const expectedChain = (id: string) =>
-  chainSeconds(dependencies, (dependent) =>
-    jobs.get(dependent)?.result || (!deploy && deployOnly(loaded, dependent, jobs.get(dependent)!.job))
-      ? 0
-      : jobDuration([...(previousJobSeconds.get(dependent)?.values() ?? [])], isExclusive(dependent)),
-  )(id);
-
 const liveJob = (id: string): LiveJob => live.jobs.find((job) => job.id === id)!;
 const statusPath = join(runDir, "status.json");
 let statusTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1322,23 +1276,18 @@ async function runJob(state: JobState): Promise<void> {
   const failFast = truthy(evaluateValue(job.strategy?.["fail-fast"] ?? true, context));
   const continueOnError = truthy(evaluateValue(job["continue-on-error"] ?? false, context));
   let ok = true;
-  // The combinations run at once, each as the machine's load allows; with the strategy's fail-fast, one failure
-  // stops those that haven't started.
+  // The combinations start at once, as GitHub starts them, at most the strategy's max-parallel at a
+  // time; with the strategy's fail-fast, one failure stops those that haven't started.
+  const maxParallel = Number(evaluateValue(job.strategy?.["max-parallel"] ?? 0, context));
+  const parallel = Number.isInteger(maxParallel) && maxParallel > 0 ? maxParallel : Number.POSITIVE_INFINITY;
   await Promise.all(
     chosen.map(({ matrix, index }) => {
-      const key = combinations.length > 1 ? `${id}-${index + 1}` : id;
-      return withSlot(
-        id,
-        expectedSeconds(key),
-        expectedChain(id),
-        isQuick(previousTimings.get(key) ?? []),
-        async (cpus) => {
-          if (cancelled || (!ok && failFast)) return;
-          const result = await runCombination(state, matrix, index, combinations.length, cpus);
-          Object.assign(state.outputs, result.outputs);
-          if (!result.ok && !continueOnError) ok = false;
-        },
-      );
+      return withSlot(id, parallel, async (cpus) => {
+        if (cancelled || (!ok && failFast)) return;
+        const result = await runCombination(state, matrix, index, combinations.length, cpus);
+        Object.assign(state.outputs, result.outputs);
+        if (!result.ok && !continueOnError) ok = false;
+      });
     }),
   );
   state.result = !ok && stoppedBy?.job === id ? "failure" : cancelled ? "cancelled" : ok ? "success" : "failure";
@@ -1348,8 +1297,7 @@ async function runJob(state: JobState): Promise<void> {
 
 // --- Runs going at once ------------------------------------------------------------------------
 // Runs of the same workflow and branch go side by side: each job combination leases a workspace of
-// its own (workspaces.ts), exclusive groups and ports are leased across runs, and combinations start
-// only while the machine's load leaves room (machine-load.ts). A new run
+// its own (workspaces.ts), and exclusive groups and ports are leased across runs. A new run
 // stops every earlier live run whose work it does all of (decideSupersession) unless that one is
 // deploying, and stops itself when an earlier live run already does all of its own; deploying
 // runs take turns for the branch's deploy lease.
@@ -1477,20 +1425,22 @@ writeStatusNow();
 }
 
 // --- Starting combinations ---------------------------------------------------------------------
-// Waiting combinations start in the order schedule.ts gives, the one holding up the most work first,
-// each once the machine's load leaves room for it (machine-load.ts, shared by every runner using this
-// tool cache); exclusive groups (the processors module's `exclusive`) never run two at once.
-// --jobs caps how many of this run's combinations run at once.
+// Every combination starts as soon as its job's needs are met, as GitHub starts them, without
+// waiting on the machine's load: a run on this Mac does what a push does on GitHub, all at once.
+// What holds a combination back is what GitHub enforces too, or what one machine needs because
+// its jobs share it: an exclusive group (the processors module's `exclusive`, for jobs that share
+// fixed ports or state) runs one combination at a time across every run, a job's strategy runs at
+// most its max-parallel combinations at once, ports a step asks for are reserved across runs
+// (ports.ts), and --jobs, when given, caps how many of this run's combinations run at once.
+// Waiting combinations start in the order they became ready.
 const slots = single["--jobs"] ? Math.max(1, Number(single["--jobs"])) : Number.POSITIVE_INFINITY;
-const machineLoad = new MachineLoad(join(toolCache, "machine-load"), loadLimits());
-const minimumJobCpus = minJobCpus(availableParallelism());
+const machineCpus = availableParallelism();
+const minimumJobCpus = minJobCpus(machineCpus);
 let freeSlots = slots;
-// This run's combinations that went through the load gate and are still running: with none, the
-// next starts whatever the load, so a busy machine never stalls the run.
-let admitted = 0;
-// Combinations admitted one at a time, in the order startWaiters hands them over.
-let admission: Promise<unknown> = Promise.resolve();
-let readyToAdmit = 0;
+// This run's combinations running now, for each one's share of the CPUs (job-cpus.ts).
+let runningCombinations = 0;
+// Each job's combinations running now, for its max-parallel.
+const runningByJob = new Map<string, number>();
 // An exclusive group is a lease shared by every run of this workflow on the machine, whatever its
 // branch or state directory, since what it protects (fixed ports) is the machine's.
 const groupLeasePath = (group: string[]) =>
@@ -1515,14 +1465,25 @@ function leaseGroups(groups: string[][], owner: string) {
   }
   return taken;
 }
-type Waiting = Waiter & { owner: string; exclusive: string[][]; start: (leases: Lease[]) => void };
-let waiters: Waiting[] = [];
+type Waiting = {
+  jobId: string;
+  maxParallel: number;
+  owner: string;
+  exclusive: string[][];
+  start: (leases: Lease[]) => void;
+};
+const waiters: Waiting[] = [];
 let retry: ReturnType<typeof setTimeout> | undefined;
+// Starts every waiting combination that may start now. The counts change here, synchronously, so
+// combinations that become ready together all count as running when each works out its CPUs.
 function startWaiters() {
-  waiters = startOrder(waiters);
   let blocked = false;
   for (let i = 0; i < waiters.length && freeSlots > 0; ) {
     const waiter = waiters[i]!;
+    if ((runningByJob.get(waiter.jobId) ?? 0) >= waiter.maxParallel) {
+      i++;
+      continue;
+    }
     // A group this run or another holds: the next waiter may go instead.
     const leases = leaseGroups(waiter.exclusive, waiter.owner);
     if (!leases) {
@@ -1532,6 +1493,8 @@ function startWaiters() {
     }
     waiters.splice(i, 1);
     freeSlots--;
+    runningCombinations++;
+    runningByJob.set(waiter.jobId, (runningByJob.get(waiter.jobId) ?? 0) + 1);
     waiter.start(leases);
   }
   // Another run frees a group without telling this one, so look again soon.
@@ -1542,66 +1505,30 @@ function startWaiters() {
     }, 1000);
 }
 // Runs `work` once the combination may start, with the CPUs it may use.
-async function withSlot(
-  jobId: string,
-  seconds: number,
-  chain: number,
-  quick: boolean,
-  work: (cpus: number) => Promise<void>,
-) {
+async function withSlot(jobId: string, maxParallel: number, work: (cpus: number) => Promise<void>) {
   const exclusive = loaded.exclusive.filter((group) => group.includes(jobId));
-  // A quick combination (schedule.ts), or one of a start-first job (Loaded.startFirst), starts at
-  // once, without waiting for --jobs or the machine's load; one in an exclusive group still waits
-  // for the group.
-  if ((quick || loaded.startFirst.includes(jobId)) && !exclusive.length) {
-    const job = liveJob(jobId);
-    if (job.state === "queued") {
-      job.state = "running";
-      updateStatus();
-    }
-    await work(availableParallelism());
-    return;
-  }
-  const groups = exclusive.map((_, index) => index);
   const owner = `${runId}/${jobId}`;
   const leases = await new Promise<Lease[]>((start) => {
-    waiters.push({ seconds, chain, groups, owner, exclusive, start });
+    waiters.push({ jobId, maxParallel, owner, exclusive, start });
     startWaiters();
   });
   const job = liveJob(jobId);
-  readyToAdmit++;
-  const turn = admission.then(() =>
-    machineLoad.admit(owner, {
-      stop: () => cancelled,
-      alone: () => admitted === 0,
-      waiting: (wait) => {
-        const note = waitNote(wait);
-        if (job.state === "queued" && job.note !== note) {
-          job.note = note;
-          updateStatus();
-        }
-      },
-    }),
-  );
-  admission = turn.catch(() => undefined);
-  const load = await turn.finally(() => readyToAdmit--);
-  if (load) admitted++;
-  if (load && job.state === "queued") {
+  if (job.state === "queued") {
     job.state = "running";
-    job.note = undefined;
     updateStatus();
   }
   try {
-    if (load) await work(jobCpus(load, readyToAdmit + 1, minimumJobCpus));
+    await work(jobCpus(machineCpus, runningCombinations, minimumJobCpus));
   } finally {
-    if (load) admitted--;
     freeSlots++;
+    runningCombinations--;
+    runningByJob.set(jobId, runningByJob.get(jobId)! - 1);
     for (const lease of leases) lease.release();
     startWaiters();
   }
 }
 say(
-  `${loaded.slug} ${loaded.file} at ${sha.slice(0, 9)} on ${branch}${deploy ? ", deploying" : ""}, ${Number.isFinite(slots) ? `at most ${slots} jobs at once` : "jobs as the machine's load allows"}` +
+  `${loaded.slug} ${loaded.file} at ${sha.slice(0, 9)} on ${branch}${deploy ? ", deploying" : ""}, ${Number.isFinite(slots) ? `at most ${slots} jobs at once` : "every job as soon as its needs are met"}` +
     (lastSuccessSha
       ? `; changes since ${single["--since"] ? `${single["--since"]} (${lastSuccessSha.slice(0, 9)})` : `the last successful run ${lastSuccessSha.slice(0, 9)}`}`
       : ""),

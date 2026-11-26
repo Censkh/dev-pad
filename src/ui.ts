@@ -8,7 +8,7 @@ export type WorkflowJob = {
   id: string;
   name: string;
   state: string;
-  /** Why the job is in its state, such as the machine's load a queued job waits for. */
+  /** Why the job is in its state, such as why a skipped job didn't run. */
   note?: string;
   needs: string[];
   logKeys: string[];
